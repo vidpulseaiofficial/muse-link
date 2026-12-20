@@ -1,0 +1,34 @@
+# MuseLink — Codex custom provider config
+#
+# File location:
+#   macOS / Linux : ~/.codex/config.toml
+#   Windows       : %USERPROFILE%\.codex\config.toml
+#
+# If you already have a config.toml, merge these lines into it.
+# IMPORTANT: `model` and `model_provider` must stay at the TOP of the
+# file, before any [table] section.
+#
+# API key (do NOT paste the real key into this file, never commit it):
+#   1. Copy GATEWAY_API_KEY from Render dashboard -> muse-link service
+#      -> Environment.
+#   2. Set it as an environment variable:
+#        Windows (cmd, then restart terminal):  setx MUSELINK_API_KEY <paste-key-here>
+#        macOS / Linux (add to ~/.zshrc):       export MUSELINK_API_KEY=<paste-key-here>
+#   `env_key` below is the NAME of that variable, not the key itself.
+#
+# Note: if the Render service name `muse-link` was already taken, your
+# URL will have a suffix (e.g. https://muse-link-xxxx.onrender.com).
+# Use your actual Render URL in base_url below.
+
+model = "muse"
+model_provider = "muselink"
+
+[model_providers.muselink]
+name = "MuseLink"
+base_url = "https://muse-link.onrender.com/v1"
+wire_api = "responses"
+env_key = "MUSELINK_API_KEY"
+
+# Model aliases that also work: muse-api, claude-muse, gpt-muse
+# Replies can take ~20 seconds to 2 minutes (Muse works behind the
+# gateway). First request after idle may add ~50-60s Render cold start.

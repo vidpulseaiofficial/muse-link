@@ -1,0 +1,45 @@
+MuseLink — Claude Code environment setup
+=========================================
+
+Gateway URL: https://muse-link.onrender.com
+(If the Render name `muse-link` was taken, your URL has a suffix,
+ e.g. https://muse-link-xxxx.onrender.com — use your actual URL.)
+
+IMPORTANT RULES
+---------------
+1. ANTHROPIC_BASE_URL is the ROOT url — do NOT add /v1 at the end.
+   Claude Code appends /v1/messages itself.
+2. Never set ANTHROPIC_BASE_URL without ANTHROPIC_AUTH_TOKEN.
+   Without a token, a saved Claude login token could be sent to the
+   gateway instead.
+3. The token is GATEWAY_API_KEY from Render dashboard ->
+   muse-link service -> Environment. Copy it yourself; never commit
+   the real key to git or paste it in chat.
+4. Model name: muse (aliases: muse-api, claude-muse, gpt-muse).
+   If Claude Code asks for a model, use: muse
+
+WINDOWS — permanent (cmd, then RESTART terminal / VS Code):
+------------------------------------------------------------
+setx ANTHROPIC_BASE_URL https://muse-link.onrender.com
+setx ANTHROPIC_AUTH_TOKEN <paste-gateway-key-here>
+
+WINDOWS — current PowerShell session only:
+------------------------------------------
+$env:ANTHROPIC_BASE_URL = "https://muse-link.onrender.com"
+$env:ANTHROPIC_AUTH_TOKEN = "<paste-gateway-key-here>"
+
+macOS / LINUX — current session (or add to ~/.zshrc / ~/.bashrc):
+-----------------------------------------------------------------
+export ANTHROPIC_BASE_URL=https://muse-link.onrender.com
+export ANTHROPIC_AUTH_TOKEN=<paste-gateway-key-here>
+
+VERIFY
+------
+1. Open a NEW terminal (setx does not apply to already-open ones).
+2. Run: claude
+3. Inside Claude Code type: /status
+   It should show the muse-link base URL and ANTHROPIC_AUTH_TOKEN
+   as the auth source.
+4. Send a short test message. Reply can take ~20 seconds to
+   2 minutes; first request after idle may add ~50-60s Render
+   cold start. That is normal for this gateway.

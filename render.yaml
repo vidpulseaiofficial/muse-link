@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: muse-link
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: GATEWAY_API_KEY
+        generateValue: true
+      - key: MUSE_API_BASE
+        value: https://vidpulse-muse-api.onrender.com
