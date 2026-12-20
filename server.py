@@ -29,7 +29,7 @@ PORT = int(os.environ.get("PORT", "8787"))
 GATEWAY_KEY = os.environ.get("GATEWAY_API_KEY", "muse-local-key")
 MUSE_BASE = os.environ.get("MUSE_API_BASE", "https://vidpulse-muse-api.onrender.com").rstrip("/")
 WAIT_TIMEOUT = int(os.environ.get("WAIT_TIMEOUT", "900"))
-POLL_SECS = 3
+POLL_SECS = 1  # speed mode: check task result every second
 MODELS = ["muse", "muse-api", "claude-muse", "gpt-muse"]
 MAX_PROMPT_CHARS = 120_000
 
@@ -44,14 +44,23 @@ def _http_json(method, url, body=None, timeout=30):
         return json.loads(r.read().decode())
 
 
-def ask_muse(prompt):
-    """Create a task on the Muse API and wait for the result text."""
+def ask_muse(prompt, progress=None):
+    """Create a task on the Muse API and wait for the result text.
+
+    If progress is a list, Muse's live progress notes are appended to it
+    as they appear, so streaming handlers can show them in real time.
+    """
     created = _http_json("POST", MUSE_BASE + "/api/tasks", {"instruction": prompt})
     task_id = created["task"]["id"]
     deadline = time.time() + WAIT_TIMEOUT
+    last_progress = ""
     while time.time() < deadline:
         time.sleep(POLL_SECS)
         task = _http_json("GET", f"{MUSE_BASE}/api/tasks/{task_id}")["task"]
+        note = (task.get("progress") or "").strip()
+        if progress is not None and note and note != last_progress:
+            last_progress = note
+            progress.append(note)
         if task["status"] == "done":
             return task.get("result") or ""
         if task["status"] == "failed":
@@ -151,10 +160,10 @@ def now():
 
 def run_async(prompt):
     """Run ask_muse in a thread so streaming handlers can heartbeat."""
-    box = {}
+    box = {"progress": []}
     def work():
         try:
-            box["result"] = ask_muse(prompt)
+            box["result"] = ask_muse(prompt, box["progress"])
         except Exception as e:  # noqa: BLE001 - reported to client
             box["error"] = str(e)
     th = threading.Thread(target=work, daemon=True)
@@ -216,11 +225,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(chunk.encode())
         self.wfile.flush()
 
-    def wait_with_heartbeat(self, th, heartbeat):
+    def wait_with_heartbeat(self, th, heartbeat, box=None, on_progress=None):
+        """Wait for the Muse thread, streaming progress notes live."""
+        sent = 0
+        last_beat = time.time()
         while th.is_alive():
-            th.join(timeout=10)
-            if th.is_alive():
+            th.join(timeout=1)
+            if box is not None and on_progress is not None:
+                notes = box.get("progress", [])
+                while sent < len(notes):
+                    on_progress(notes[sent])
+                    sent += 1
+            if th.is_alive() and time.time() - last_beat >= 10:
                 heartbeat()
+                last_beat = time.time()
 
     def do_OPTIONS(self):
         self.send_json(200, {"ok": True})
@@ -316,8 +334,11 @@ class Handler(BaseHTTPRequestHandler):
                       "model": model,
                       "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
         chunk({"role": "assistant", "content": ""})
+        chunk({"reasoning_content": "Muse kaam kar raha hai...\n"})
         th, box = run_async(prompt)
-        self.wait_with_heartbeat(th, lambda: self.wfile.write(b": keep-alive\n\n") or self.wfile.flush())
+        self.wait_with_heartbeat(
+            th, lambda: self.wfile.write(b": keep-alive\n\n") or self.wfile.flush(),
+            box, lambda note: chunk({"reasoning_content": note + "\n"}))
         if "error" in box:
             chunk({"content": f"[gateway error] {box['error']}"}, "stop")
         else:
@@ -402,30 +423,56 @@ class Handler(BaseHTTPRequestHandler):
             self.sse(obj, event=name)
         ev("response.created", {"response": response_obj(None, "in_progress")})
         ev("response.in_progress", {"response": response_obj(None, "in_progress")})
+        rsid = "rs_" + uuid.uuid4().hex[:24]
+        progress_text = ["Muse kaam kar raha hai..."]
+        ev("response.output_item.added", {"output_index": 0, "item": {
+            "id": rsid, "type": "reasoning", "summary": []}})
+        ev("response.reasoning_summary_part.added", {
+            "item_id": rsid, "output_index": 0, "summary_index": 0,
+            "part": {"type": "summary_text", "text": ""}})
+        ev("response.reasoning_summary_text.delta", {
+            "item_id": rsid, "output_index": 0, "summary_index": 0,
+            "delta": progress_text[0]})
+        def on_progress(note):
+            progress_text.append(note)
+            ev("response.reasoning_summary_text.delta", {
+                "item_id": rsid, "output_index": 0, "summary_index": 0,
+                "delta": "\n" + note})
         th, box = run_async(prompt)
-        self.wait_with_heartbeat(th, lambda: self.wfile.write(b": keep-alive\n\n") or self.wfile.flush())
+        self.wait_with_heartbeat(
+            th, lambda: self.wfile.write(b": keep-alive\n\n") or self.wfile.flush(),
+            box, on_progress)
+        summary = "\n".join(progress_text)
+        ev("response.reasoning_summary_text.done", {
+            "item_id": rsid, "output_index": 0, "summary_index": 0, "text": summary})
+        ev("response.reasoning_summary_part.done", {
+            "item_id": rsid, "output_index": 0, "summary_index": 0,
+            "part": {"type": "summary_text", "text": summary}})
+        ev("response.output_item.done", {"output_index": 0, "item": {
+            "id": rsid, "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": summary}]}})
         result = box.get("result", f"[gateway error] {box.get('error', 'unknown')}")
         for item in output_items(result):
-            ev("response.output_item.added", {"output_index": 0, "item": item})
+            ev("response.output_item.added", {"output_index": 1, "item": item})
             if item["type"] == "message":
                 ev("response.content_part.added",
-                   {"item_id": item["id"], "output_index": 0, "content_index": 0,
+                   {"item_id": item["id"], "output_index": 1, "content_index": 0,
                     "part": {"type": "output_text", "text": "", "annotations": []}})
                 for i in range(0, len(result), 60):
                     ev("response.output_text.delta",
-                       {"item_id": item["id"], "output_index": 0, "content_index": 0,
+                       {"item_id": item["id"], "output_index": 1, "content_index": 0,
                         "delta": result[i:i + 60]})
                 ev("response.output_text.done",
-                   {"item_id": item["id"], "output_index": 0, "content_index": 0, "text": result})
+                   {"item_id": item["id"], "output_index": 1, "content_index": 0, "text": result})
                 ev("response.content_part.done",
-                   {"item_id": item["id"], "output_index": 0, "content_index": 0,
+                   {"item_id": item["id"], "output_index": 1, "content_index": 0,
                     "part": {"type": "output_text", "text": result, "annotations": []}})
             else:
                 ev("response.function_call_arguments.delta",
-                   {"item_id": item["id"], "output_index": 0, "delta": item["arguments"]})
+                   {"item_id": item["id"], "output_index": 1, "delta": item["arguments"]})
                 ev("response.function_call_arguments.done",
-                   {"item_id": item["id"], "output_index": 0, "arguments": item["arguments"]})
-            ev("response.output_item.done", {"output_index": 0, "item": item})
+                   {"item_id": item["id"], "output_index": 1, "arguments": item["arguments"]})
+            ev("response.output_item.done", {"output_index": 1, "item": item})
         ev("response.completed", {"response": response_obj(result)})
 
     # ----- Anthropic Messages (Claude Code) -----
@@ -472,11 +519,23 @@ class Handler(BaseHTTPRequestHandler):
             "content": [], "stop_reason": None, "stop_sequence": None,
             "usage": {"input_tokens": est_tokens(prompt), "output_tokens": 0}}},
             event="message_start")
+        self.sse({"type": "content_block_start", "index": 0,
+                  "content_block": {"type": "thinking", "thinking": ""}},
+                 event="content_block_start")
+        def thinking(text):
+            self.sse({"type": "content_block_delta", "index": 0,
+                      "delta": {"type": "thinking_delta", "thinking": text}},
+                     event="content_block_delta")
+        thinking("Muse kaam kar raha hai...")
         th, box = run_async(prompt)
-        self.wait_with_heartbeat(th, lambda: self.sse({"type": "ping"}, event="ping"))
+        self.wait_with_heartbeat(
+            th, lambda: self.sse({"type": "ping"}, event="ping"),
+            box, lambda note: thinking("\n" + note))
+        self.sse({"type": "content_block_stop", "index": 0},
+                 event="content_block_stop")
         result = box.get("result", f"[gateway error] {box.get('error', 'unknown')}")
         blocks, stop = content_blocks(result)
-        for i, block in enumerate(blocks):
+        for i, block in enumerate(blocks, start=1):
             if block["type"] == "text":
                 self.sse({"type": "content_block_start", "index": i,
                           "content_block": {"type": "text", "text": ""}},

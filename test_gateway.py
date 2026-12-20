@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Mock(BaseHTTPRequestHandler):
     result = "Assalam-o-Alaikum! Main Muse hoon."
     last_prompt = ""
+    gets = 0
 
     def log_message(self, *a):
         pass
@@ -26,7 +27,12 @@ class Mock(BaseHTTPRequestHandler):
         self._j({"task": {"id": "task_mock1", "status": "pending"}})
 
     def do_GET(self):
-        self._j({"task": {"id": "task_mock1", "status": "done", "result": Mock.result}})
+        Mock.gets += 1
+        if Mock.gets % 2 == 1:  # first poll: still working, with progress note
+            self._j({"task": {"id": "task_mock1", "status": "pending",
+                              "progress": "File parh raha hoon..."}})
+        else:
+            self._j({"task": {"id": "task_mock1", "status": "done", "result": Mock.result}})
 
 
 def main():
@@ -66,19 +72,19 @@ def main():
         print("chat", c, json.loads(chat)["choices"][0]["message"]["content"])
         c, stream = req("/v1/chat/completions", {"model": "muse", "stream": True,
                         "messages": [{"role": "user", "content": "hi"}]})
-        print("chat stream", c, "[DONE]" in stream)
+        print("chat stream", c, "[DONE]" in stream, "progress-live:", "File parh raha hoon" in stream)
         c, resp = req("/v1/responses", {"model": "muse", "instructions": "be short", "input": "hi"})
         print("responses", c, json.loads(resp)["output"][0]["content"][0]["text"])
         c, rstream = req("/v1/responses", {"model": "muse", "stream": True,
                          "input": [{"role": "user", "content": "hi"}]})
-        print("responses stream", c, "response.completed" in rstream)
+        print("responses stream", c, "response.completed" in rstream, "progress-live:", "reasoning_summary_text.delta" in rstream and "File parh raha hoon" in rstream)
         c, msg = req("/v1/messages", {"model": "muse", "max_tokens": 100, "system": "short",
                      "messages": [{"role": "user", "content": "hi"}]},
                      key=None, headers={"x-api-key": "testkey", "anthropic-version": "2023-06-01"})
         print("anthropic", c, json.loads(msg)["content"][0]["text"], json.loads(msg)["stop_reason"])
         c, mstream = req("/v1/messages", {"model": "muse", "max_tokens": 100, "stream": True,
                          "messages": [{"role": "user", "content": "hi"}]})
-        print("anthropic stream", c, "message_stop" in mstream)
+        print("anthropic stream", c, "message_stop" in mstream, "progress-live:", "thinking_delta" in mstream and "File parh raha hoon" in mstream)
         Mock.result = '{"tool_calls":[{"name":"shell","arguments":{"command":"ls"}}]}'
         c, tool = req("/v1/chat/completions", {"model": "muse",
                       "tools": [{"type": "function", "function": {"name": "shell"}}],
