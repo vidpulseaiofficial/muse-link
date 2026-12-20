@@ -20,6 +20,10 @@ Env:
   GATEWAY_API_KEY   key clients must send (default: muse-local-key — change it)
   MUSE_API_BASE     default https://vidpulse-muse-api.onrender.com
   WAIT_TIMEOUT      seconds to wait for Muse, default 900
+  FAST_API_KEY      optional: real LLM API key for model=fast (true streaming)
+  FAST_API_BASE     default https://openrouter.ai/api/v1 (any OpenAI-compatible)
+  FAST_MODEL        default deepseek/deepseek-v4.1-flash
+  FAST_DEFAULT      1 = route model=muse to fast API too (Muse only via model=muse-brain)
 """
 import json, os, threading, time, urllib.request, urllib.error, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +34,11 @@ GATEWAY_KEY = os.environ.get("GATEWAY_API_KEY", "muse-local-key")
 MUSE_BASE = os.environ.get("MUSE_API_BASE", "https://vidpulse-muse-api.onrender.com").rstrip("/")
 WAIT_TIMEOUT = int(os.environ.get("WAIT_TIMEOUT", "900"))
 POLL_SECS = 1  # speed mode: check task result every second
-MODELS = ["muse", "muse-api", "claude-muse", "gpt-muse"]
+MODELS = ["muse", "muse-api", "claude-muse", "gpt-muse", "fast", "muse-fast", "muse-brain"]
+FAST_API_KEY = os.environ.get("FAST_API_KEY", "")
+FAST_API_BASE = os.environ.get("FAST_API_BASE", "https://openrouter.ai/api/v1").rstrip("/")
+FAST_MODEL = os.environ.get("FAST_MODEL", "deepseek/deepseek-v4.1-flash")
+FAST_DEFAULT = os.environ.get("FAST_DEFAULT", "") == "1"
 MAX_PROMPT_CHARS = 120_000
 
 
@@ -66,6 +74,132 @@ def ask_muse(prompt, progress=None):
         if task["status"] == "failed":
             raise RuntimeError(task.get("result") or "Muse task failed")
     raise TimeoutError(f"Muse did not answer within {WAIT_TIMEOUT}s (task {task_id})")
+
+
+
+# ---------- fast backend: real LLM API (true token streaming) ----------
+
+def _fast_tools(tools):
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = fn.get("name")
+        if not name:
+            continue
+        out.append({"type": "function", "function": {
+            "name": name,
+            "description": fn.get("description", ""),
+            "parameters": fn.get("parameters") or fn.get("input_schema") or {"type": "object", "properties": {}}}})
+    return out or None
+
+
+def ask_fast(system, messages, tools=None, on_delta=None):
+    """Call an OpenAI-compatible LLM API with real streaming.
+
+    Returns result text, or a tool_calls JSON string (same shape Muse
+    returns) so existing formatting code works unchanged.
+    """
+    if not FAST_API_KEY:
+        raise RuntimeError("model=fast chahiye lekin FAST_API_KEY set nahi hai. "
+                           "Render Environment mein FAST_API_KEY lagao.")
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    for role, text in messages:
+        if role == "tool":
+            msgs.append({"role": "user", "content": text})
+        elif role in ("user", "assistant", "system"):
+            msgs.append({"role": role, "content": text})
+        else:
+            msgs.append({"role": "user", "content": text})
+    body = {"model": FAST_MODEL, "messages": msgs, "stream": True}
+    ft = _fast_tools(tools)
+    if ft:
+        body["tools"] = ft
+    req = urllib.request.Request(
+        FAST_API_BASE + "/chat/completions",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + FAST_API_KEY})
+    text_parts, calls = [], {}
+    with urllib.request.urlopen(req, timeout=WAIT_TIMEOUT) as r:
+        for raw in r:
+            line = raw.decode(errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            for choice in obj.get("choices", []):
+                delta = choice.get("delta") or choice.get("message") or {}
+                content = delta.get("content")
+                if content:
+                    text_parts.append(content)
+                    if on_delta:
+                        on_delta(content)
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    cur = calls.setdefault(idx, {"name": "", "arguments": ""})
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        cur["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        cur["arguments"] += fn["arguments"]
+    if calls:
+        return json.dumps({"tool_calls": [
+            {"name": c["name"], "arguments": c["arguments"]}
+            for _, c in sorted(calls.items()) if c["name"]]})
+    return "".join(text_parts)
+
+
+def _local_instant(system, messages):
+    """Instant local answers for trivial requests (no Muse turn burned).
+
+    Codex sends a separate title-generation request for every task; that
+    alone doubled the wait. Greetings too.
+    """
+    joined = (system or "") + "\n" + "\n".join(t for _, t in messages)
+    last_user = ""
+    for role, text in reversed(messages):
+        if role == "user" and text.strip():
+            last_user = text.strip()
+            break
+    if "short title for a task" in joined:
+        cand = last_user
+        for marker in ("prompt:", "Prompt:", "user prompt"):
+            if marker in cand:
+                cand = cand.split(marker)[-1].strip()
+        lines = [ln.strip(" -*#") for ln in cand.splitlines() if ln.strip()]
+        title = (lines[-1] if lines else "New task")[:36].strip() or "New task"
+        return json.dumps({"title": title, "description": title[:100]})
+    words = last_user.lower().strip("!.? ").split()
+    if words and len(words) <= 4 and all(w in (
+            "hi", "hello", "hey", "salam", "assalam", "alaikum", "aoa", "yo",
+            "badar", "bhai", "muse") for w in words):
+        return "Wa-alaikum assalam Badar! Main hazir hoon, batao kya kaam hai?"
+    return None
+
+
+def ask_model(model, prompt, system="", messages=None, tools=None,
+              on_delta=None, progress=None):
+    """Route: instant local -> fast API -> Muse brain."""
+    messages = messages or []
+    instant = _local_instant(system, messages)
+    if instant is not None:
+        if on_delta:
+            on_delta(instant)
+        return instant
+    m = (model or "muse").lower()
+    use_fast = m in ("fast", "muse-fast") or (FAST_DEFAULT and m != "muse-brain")
+    if use_fast:
+        return ask_fast(system, messages, tools, on_delta)
+    return ask_muse(prompt, progress)
 
 
 # ---------- prompt building ----------
@@ -158,12 +292,14 @@ def now():
     return int(time.time())
 
 
-def run_async(prompt):
-    """Run ask_muse in a thread so streaming handlers can heartbeat."""
-    box = {"progress": []}
+def run_async(prompt, model="muse", system="", messages=None, tools=None):
+    """Run the model in a thread; deltas/progress queue into box."""
+    box = {"progress": [], "deltas": []}
     def work():
         try:
-            box["result"] = ask_muse(prompt, box["progress"])
+            box["result"] = ask_model(
+                model, prompt, system, messages, tools,
+                on_delta=box["deltas"].append, progress=box["progress"])
         except Exception as e:  # noqa: BLE001 - reported to client
             box["error"] = str(e)
     th = threading.Thread(target=work, daemon=True)
@@ -225,17 +361,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(chunk.encode())
         self.wfile.flush()
 
-    def wait_with_heartbeat(self, th, heartbeat, box=None, on_progress=None):
-        """Wait for the Muse thread, streaming progress notes live."""
+    def wait_with_heartbeat(self, th, heartbeat, box=None, on_progress=None,
+                            on_delta=None):
+        """Wait for the model thread, streaming progress + text deltas live."""
         sent = 0
+        sent_d = 0
         last_beat = time.time()
-        while th.is_alive():
-            th.join(timeout=1)
+        while True:
+            if th.is_alive():
+                th.join(timeout=0.2)
             if box is not None and on_progress is not None:
                 notes = box.get("progress", [])
                 while sent < len(notes):
                     on_progress(notes[sent])
                     sent += 1
+            if box is not None and on_delta is not None:
+                deltas = box.get("deltas", [])
+                while sent_d < len(deltas):
+                    on_delta(deltas[sent_d])
+                    sent_d += 1
+            if not th.is_alive():
+                break
             if th.is_alive() and time.time() - last_beat >= 10:
                 heartbeat()
                 last_beat = time.time()
@@ -311,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
 
         if not data.get("stream"):
-            result = ask_muse(prompt)
+            result = ask_model(model, prompt, system, msgs, data.get("tools"))
             calls = parse_tool_calls(result)
             message = {"role": "assistant", "content": None if calls else result}
             if calls:
@@ -334,11 +480,14 @@ class Handler(BaseHTTPRequestHandler):
                       "model": model,
                       "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
         chunk({"role": "assistant", "content": ""})
-        chunk({"reasoning_content": "Muse kaam kar raha hai...\n"})
-        th, box = run_async(prompt)
+        streamed = [False]
+        def on_delta(text):
+            streamed[0] = True
+            chunk({"content": text})
+        th, box = run_async(prompt, model, system, msgs, data.get("tools"))
         self.wait_with_heartbeat(
             th, lambda: self.wfile.write(b": keep-alive\n\n") or self.wfile.flush(),
-            box, lambda note: chunk({"reasoning_content": note + "\n"}))
+            box, lambda note: chunk({"reasoning_content": note + "\n"}), on_delta)
         if "error" in box:
             chunk({"content": f"[gateway error] {box['error']}"}, "stop")
         else:
@@ -350,8 +499,9 @@ class Handler(BaseHTTPRequestHandler):
                      "function": {"name": c["name"], "arguments": c["arguments"]}}
                     for i, c in enumerate(calls)]}, "tool_calls")
             else:
-                for i in range(0, len(result), 60):
-                    chunk({"content": result[i:i + 60]})
+                if not streamed[0]:
+                    for i in range(0, len(result), 60):
+                        chunk({"content": result[i:i + 60]})
                 chunk({}, "stop")
         self.sse("[DONE]")
 
@@ -412,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
                               "total_tokens": est_tokens(prompt) + est_tokens(result or "")}}
 
         if not data.get("stream"):
-            self.send_json(200, response_obj(ask_muse(prompt)))
+            self.send_json(200, response_obj(ask_model(model, prompt, system, msgs, tools)))
             return
 
         self.sse_open()
@@ -438,10 +588,23 @@ class Handler(BaseHTTPRequestHandler):
             ev("response.reasoning_summary_text.delta", {
                 "item_id": rsid, "output_index": 0, "summary_index": 0,
                 "delta": "\n" + note})
-        th, box = run_async(prompt)
+        streamed = [False]
+        def on_delta(text):
+            if not streamed[0]:
+                streamed[0] = True
+                ev("response.output_item.added", {"output_index": 1, "item": {
+                    "id": mid, "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": []}})
+                ev("response.content_part.added", {
+                    "item_id": mid, "output_index": 1, "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []}})
+            ev("response.output_text.delta", {
+                "item_id": mid, "output_index": 1, "content_index": 0,
+                "delta": text})
+        th, box = run_async(prompt, model, system, msgs, tools)
         self.wait_with_heartbeat(
             th, lambda: self.wfile.write(b": keep-alive\n\n") or self.wfile.flush(),
-            box, on_progress)
+            box, on_progress, on_delta)
         summary = "\n".join(progress_text)
         ev("response.reasoning_summary_text.done", {
             "item_id": rsid, "output_index": 0, "summary_index": 0, "text": summary})
@@ -453,12 +616,14 @@ class Handler(BaseHTTPRequestHandler):
             "summary": [{"type": "summary_text", "text": summary}]}})
         result = box.get("result", f"[gateway error] {box.get('error', 'unknown')}")
         for item in output_items(result):
-            ev("response.output_item.added", {"output_index": 1, "item": item})
+            if not (streamed[0] and item["type"] == "message"):
+                ev("response.output_item.added", {"output_index": 1, "item": item})
             if item["type"] == "message":
-                ev("response.content_part.added",
-                   {"item_id": item["id"], "output_index": 1, "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []}})
-                for i in range(0, len(result), 60):
+                if not streamed[0]:
+                    ev("response.content_part.added",
+                       {"item_id": item["id"], "output_index": 1, "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []}})
+                for i in range(0, len(result), 60) if not streamed[0] else []:
                     ev("response.output_text.delta",
                        {"item_id": item["id"], "output_index": 1, "content_index": 0,
                         "delta": result[i:i + 60]})
@@ -504,7 +669,7 @@ class Handler(BaseHTTPRequestHandler):
             return [{"type": "text", "text": result}], "end_turn"
 
         if not data.get("stream"):
-            result = ask_muse(prompt)
+            result = ask_model(model, prompt, system, msgs, tools)
             blocks, stop = content_blocks(result)
             self.send_json(200, {
                 "id": mid, "type": "message", "role": "assistant", "model": model,
@@ -526,21 +691,34 @@ class Handler(BaseHTTPRequestHandler):
             self.sse({"type": "content_block_delta", "index": 0,
                       "delta": {"type": "thinking_delta", "thinking": text}},
                      event="content_block_delta")
-        thinking("Muse kaam kar raha hai...")
-        th, box = run_async(prompt)
+        streamed = [False]
+        def on_delta(text):
+            if not streamed[0]:
+                streamed[0] = True
+                self.sse({"type": "content_block_stop", "index": 0},
+                         event="content_block_stop")
+                self.sse({"type": "content_block_start", "index": 1,
+                          "content_block": {"type": "text", "text": ""}},
+                         event="content_block_start")
+            self.sse({"type": "content_block_delta", "index": 1,
+                      "delta": {"type": "text_delta", "text": text}},
+                     event="content_block_delta")
+        th, box = run_async(prompt, model, system, msgs, tools)
         self.wait_with_heartbeat(
             th, lambda: self.sse({"type": "ping"}, event="ping"),
-            box, lambda note: thinking("\n" + note))
-        self.sse({"type": "content_block_stop", "index": 0},
-                 event="content_block_stop")
+            box, lambda note: thinking("\n" + note), on_delta)
+        if not streamed[0]:
+            self.sse({"type": "content_block_stop", "index": 0},
+                     event="content_block_stop")
         result = box.get("result", f"[gateway error] {box.get('error', 'unknown')}")
         blocks, stop = content_blocks(result)
         for i, block in enumerate(blocks, start=1):
             if block["type"] == "text":
-                self.sse({"type": "content_block_start", "index": i,
-                          "content_block": {"type": "text", "text": ""}},
-                         event="content_block_start")
-                for j in range(0, len(result), 60):
+                if not streamed[0]:
+                    self.sse({"type": "content_block_start", "index": i,
+                              "content_block": {"type": "text", "text": ""}},
+                             event="content_block_start")
+                for j in range(0, len(result), 60) if not streamed[0] else []:
                     self.sse({"type": "content_block_delta", "index": i,
                               "delta": {"type": "text_delta", "text": result[j:j + 60]}},
                              event="content_block_delta")

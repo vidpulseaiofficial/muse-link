@@ -11,3 +11,11 @@ services:
         generateValue: true
       - key: MUSE_API_BASE
         value: https://vidpulse-muse-api.onrender.com
+      - key: FAST_API_KEY
+        sync: false
+      - key: FAST_API_BASE
+        value: https://openrouter.ai/api/v1
+      - key: FAST_MODEL
+        value: deepseek/deepseek-v4.1-flash
+      - key: FAST_DEFAULT
+        sync: false

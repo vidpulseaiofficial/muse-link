@@ -104,3 +104,29 @@ curl http://localhost:8787/v1/chat/completions \
   set a strong `GATEWAY_API_KEY`. A second always-on Render free service
   shares the 750 free hours/month with the Muse API service — both awake
   24/7 will run out mid-month, so local running is recommended.
+
+## Fast route (real LLM API, true streaming)
+
+Muse brain wala route har turn 20-60s leta hai (agent turn hai, raw model nahi).
+Fast API jaisa feel chahiye to ek asli LLM API key lagao:
+
+Render Environment mein set karo:
+- `FAST_API_KEY` = provider ki key (chat mein kabhi mat bhejna)
+- `FAST_API_BASE` = provider ka OpenAI-compatible base URL
+- `FAST_MODEL` = model id
+- `FAST_DEFAULT` = `1` (phir `model=muse` bhi fast route se jayega;
+  Muse brain ke liye `model=muse-brain` use karo)
+
+Models: `fast` / `muse-fast` hamesha fast API, `muse-brain` hamesha Muse,
+`muse` FAST_DEFAULT par depend karta hai.
+
+Provider presets (Dec 2026 research):
+- Gemini free (no card, Pakistan ok): base `https://generativelanguage.googleapis.com/v1beta/openai`,
+  model AI Studio se Flash-Lite wala id check karke lagao. Free quota limited hai.
+- OpenRouter sasta paid: base `https://openrouter.ai/api/v1`,
+  model `deepseek/deepseek-v4.1-flash` (~$0.05/$0.48 per 1M tokens).
+- Groq free tez lekin quota chhota: base `https://api.groq.com/openai/v1`,
+  model `openai/gpt-oss-120b`.
+
+Note: Codex ki title-generation request aur sirf greeting gateway khud
+instant jawab deta hai, Muse turn burn nahi hota.
