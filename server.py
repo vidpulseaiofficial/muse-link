@@ -25,7 +25,7 @@ Env:
   FAST_MODEL        default deepseek/deepseek-v4.1-flash
   FAST_DEFAULT      1 = route model=muse to fast API too (Muse only via model=muse-brain)
 """
-import json, os, re, threading, time, urllib.request, urllib.error, uuid
+import itertools, json, os, re, threading, time, urllib.request, urllib.error, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -299,9 +299,20 @@ def parse_tool_calls(result):
         if text.lower().startswith("json"):
             text = text[4:]
         text = text.strip()
-    try:
-        obj = json.loads(text)
-    except Exception:
+    obj = None
+    # Repair common truncation: model sometimes drops closing ]} on
+    # very long tool calls, which would leak raw JSON as chat text.
+    suffixes = [""]
+    for n in range(1, 7):
+        for combo in itertools.product('}"]', repeat=n):
+            suffixes.append("".join(combo))
+    for cand in [text + suf for suf in suffixes]:
+        try:
+            obj = json.loads(cand)
+            break
+        except Exception:
+            continue
+    if obj is None:
         return None
     if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list) and obj["tool_calls"]:
         calls = []
