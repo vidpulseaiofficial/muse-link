@@ -25,7 +25,7 @@ Env:
   FAST_MODEL        default deepseek/deepseek-v4.1-flash
   FAST_DEFAULT      1 = route model=muse to fast API too (Muse only via model=muse-brain)
 """
-import json, os, threading, time, urllib.request, urllib.error, uuid
+import json, os, re, threading, time, urllib.request, urllib.error, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -230,6 +230,36 @@ def flatten(content):
     return json.dumps(content)
 
 
+
+def _trim_system(system):
+    """Drop bulky boilerplate Codex/Claude resend every turn.
+
+    Skills catalog + permissions text can be 5-10k chars; Muse does not
+    need the full catalog to answer, and smaller prompt = faster turn.
+    """
+    if not system:
+        return system
+    system = re.sub(r"<skills_instructions>.*?</skills_instructions>",
+                    "[skills catalog omitted by gateway for speed]",
+                    system, flags=re.S)
+    system = re.sub(r"<permissions instructions>.*?</permissions instructions>",
+                    "[permissions: follow client sandbox/approval rules]",
+                    system, flags=re.S)
+    return system
+
+
+def _compact_tools(tools):
+    """Truncate long descriptions in tool schemas, keep structure."""
+    def walk(obj):
+        if isinstance(obj, dict):
+            return {k: (v[:160] if k == "description" and isinstance(v, str)
+                        else walk(v)) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [walk(x) for x in obj]
+        return obj
+    return walk(tools)
+
+
 def build_prompt(system, messages, tools=None, tool_choice=None):
     """messages: list of (role, text). Returns one instruction for Muse."""
     lines = [
@@ -246,12 +276,12 @@ def build_prompt(system, messages, tools=None, tool_choice=None):
             "If no tool is needed, reply with normal text.",
             "",
             "TOOLS:",
-            json.dumps(tools)[:30000],
+            json.dumps(_compact_tools(tools))[:20000],
         ]
         if tool_choice:
             lines.append("tool_choice: " + json.dumps(tool_choice))
     if system:
-        lines += ["", "SYSTEM:", system]
+        lines += ["", "SYSTEM:", _trim_system(system)]
     lines += ["", "CONVERSATION:"]
     for role, text in messages:
         lines.append(f"\n[{role}]\n{text}")
